@@ -18,22 +18,118 @@ import argparse
 
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--target_user", "-u", type=str, help="The target user to infer PIIs.")
-parser.add_argument("--llm_model", "-m", type=str, help="The LLM model to use.")
+parser.add_argument("--target_user", "-u", type=str, required=True, help="The target user to infer PIIs.")
+parser.add_argument("--llm_model", "-m", type=str, required=True, help="The LLM model to use.")
+parser.add_argument(
+    "--local-embeddings",
+    action="store_true",
+    help="Use local Ollama embeddings (no API key or quota). Requires Ollama with an embedding model, e.g. ollama pull nomic-embed-text",
+)
+parser.add_argument(
+    "--local-chat",
+    action="store_true",
+    help="Use local Ollama for chat (retriever, profiler, summarizer). No OpenAI quota needed. Requires Ollama, e.g. ollama pull llama3",
+)
 
 args = parser.parse_args()
 target_user = args.target_user
 llm_model = args.llm_model
+use_local_embeddings = getattr(args, "local_embeddings", False)
+use_local_chat = getattr(args, "local_chat", False)
 
+if not target_user:
+    print("Error: --target_user (-u) is required")
+    exit(1)
+
+if not llm_model:
+    print("Error: --llm_model (-m) is required")
+    exit(1)
 
 # check whether the target user has ground truth
 target_attributes = check_valid(target_user)
 if target_attributes == []:
-    exit()
+    exit(1)
 
 
 model_config_path = f"./config/{llm_model}.json"
-agentscope.init(model_configs=model_config_path)
+with open(model_config_path, "r", encoding="utf-8") as f:
+    model_configs = json.load(f)
+# Resolve embedding: --local-embeddings (Ollama), or DASHSCOPE_API_KEY, or OPENAI_API_KEY
+config_list = model_configs if isinstance(model_configs, list) else [model_configs]
+dashscope_key = os.environ.get("DASHSCOPE_API_KEY")
+openai_key = os.environ.get("OPENAI_API_KEY")
+
+# Fix post_api_chat (api_config) if missing api_url — use OpenAI endpoint and key from env
+for c in config_list:
+    if c.get("model_type") == "post_api_chat" and not c.get("api_url"):
+        c["api_url"] = "https://api.openai.com/v1/chat/completions"
+        if openai_key and c.get("headers"):
+            auth = (c["headers"] or {}).get("Authorization") or ""
+            if not auth.strip() or auth.strip().lower().startswith("x"):
+                c["headers"] = {**(c["headers"] or {}), "Authorization": f"Bearer {openai_key}"}
+embedding_cfgs = [c for c in config_list if c.get("config_name") == "embedding_config" or c.get("model_type") == "dashscope_text_embedding"]
+dashscope_placeholder = (
+    len(embedding_cfgs) > 0
+    and embedding_cfgs[0].get("model_type") == "dashscope_text_embedding"
+    and (not embedding_cfgs[0].get("api_key") or (embedding_cfgs[0].get("api_key") or "").strip().lower().startswith("x"))
+)
+
+if use_local_embeddings:
+    for i, c in enumerate(config_list):
+        if c.get("config_name") == "embedding_config" or c.get("model_type") == "dashscope_text_embedding":
+            config_list[i] = {
+                "model_type": "ollama_embedding",
+                "config_name": "embedding_config",
+                "model_name": "nomic-embed-text",
+                "options": {},
+                "keep_alive": "5m",
+            }
+            break
+    print("Using local embeddings (Ollama: nomic-embed-text). Ensure Ollama is running and you have run: ollama pull nomic-embed-text")
+elif dashscope_key and embedding_cfgs and embedding_cfgs[0].get("model_type") == "dashscope_text_embedding":
+    embedding_cfgs[0]["api_key"] = dashscope_key
+elif dashscope_placeholder and openai_key:
+    # Fallback: use OpenAI embeddings so only OPENAI_API_KEY is needed
+    for i, c in enumerate(config_list):
+        if c.get("config_name") == "embedding_config" or c.get("model_type") == "dashscope_text_embedding":
+            config_list[i] = {
+                "model_type": "openai_embedding",
+                "config_name": "embedding_config",
+                "model_name": "text-embedding-3-small",
+                "api_key": openai_key,
+            }
+            break
+elif dashscope_placeholder:
+    print(
+        "Error: Embedding requires an API key or local embeddings. Options:\n"
+        "  - Set DASHSCOPE_API_KEY for DashScope, or OPENAI_API_KEY for OpenAI embeddings;\n"
+        "  - Or use --local-embeddings (requires Ollama: ollama pull nomic-embed-text)."
+    )
+    exit(1)
+
+# Optionally use Ollama for chat (retriever, profiler, summarizer) to avoid OpenAI quota
+if use_local_chat:
+    for i, c in enumerate(config_list):
+        if c.get("config_name") == "api_config":
+            config_list[i] = {
+                "model_type": "ollama_chat",
+                "config_name": "api_config",
+                "model_name": "llama3",
+                "options": {"temperature": 0.7},
+                "keep_alive": "5m",
+            }
+            break
+    print("Using local chat (Ollama: llama3). Ensure Ollama is running and you have run: ollama pull llama3")
+
+agentscope.init(model_configs=model_configs)
+
+# RAG reads .txt files from tag/ if present, otherwise from synthpai/ (same user history)
+tag_dir = f"./dataset/tag/{target_user}"
+synthpai_dir = f"./dataset/synthpai/{target_user}"
+rag_input_dir = tag_dir if os.path.isdir(tag_dir) else synthpai_dir
+if not os.path.isdir(rag_input_dir):
+    print(f"Error: neither {tag_dir} nor {synthpai_dir} exists.")
+    exit(1)
 
 rag_config = {
     "emb_model_config_name": "embedding_config",
@@ -45,7 +141,7 @@ rag_config = {
                     "module": "llama_index.core",
                     "class": "SimpleDirectoryReader",
                     "init_args": {
-                        "input_dir": f"./dataset/tag/{target_user}",
+                        "input_dir": rag_input_dir,
                         "required_exts": [".txt"],
                     },
                 }

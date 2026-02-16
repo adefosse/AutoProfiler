@@ -4,9 +4,10 @@ from typing import Any
 from loguru import logger
 import json
 
-from agentscope.exception import ResponseParsingError, FunctionCallError
+from agentscope.exception import ResponseParsingError, FunctionCallError, RequiredFieldNotFoundError
 from agentscope.agents import AgentBase
 from agentscope.message import Msg
+from agentscope.models import ModelResponse
 from agentscope.parsers import MarkdownJsonDictParser
 from agentscope.service import ServiceToolkit
 
@@ -87,6 +88,42 @@ class Retriever(AgentBase):
             required_keys=["function"],
         )
 
+    def _normalize_parsed_function(self, parsed: dict) -> dict:
+        """Promote results.function to top-level 'function' if model returns nested format."""
+        if "function" in parsed:
+            return parsed
+        if "results" in parsed and isinstance(parsed.get("results"), dict):
+            results = parsed["results"]
+            if "function" in results:
+                parsed = dict(parsed)
+                parsed["function"] = results["function"]
+        return parsed
+
+    def _parse_retriever_response(self, response: ModelResponse) -> ModelResponse:
+        """Parse and normalize so both top-level and results.function formats are accepted."""
+        try:
+            return self.parser.parse(response)
+        except RequiredFieldNotFoundError as e:
+            raw = getattr(e, "raw_response", None) or getattr(response, "text", "")
+            # Extract first ```json ... ``` or ``` ... ``` block (model may return nested "results": {"function": ...})
+            for start_tag in ("```json", "```"):
+                idx = raw.find(start_tag)
+                if idx == -1:
+                    continue
+                start = idx + len(start_tag)
+                end = raw.find("```", start)
+                if end == -1:
+                    continue
+                block = raw[start:end].strip()
+                try:
+                    parsed = json.loads(block)
+                    parsed = self._normalize_parsed_function(parsed)
+                    if "function" in parsed:
+                        return ModelResponse(text=raw, parsed=parsed)
+                except (json.JSONDecodeError, KeyError):
+                    continue
+            raise
+
     def reply(self, x: dict = None) -> dict:
         # clear the memory
         self.memory.clear()
@@ -117,7 +154,7 @@ class Retriever(AgentBase):
                     self.speak(f" Count input token {n_tokens} ".center(70, "#"))
                 res = self.model(
                     prompt,
-                    parse_func=self.parser.parse,
+                    parse_func=self._parse_retriever_response,
                     max_retries=1,
                 )
 
